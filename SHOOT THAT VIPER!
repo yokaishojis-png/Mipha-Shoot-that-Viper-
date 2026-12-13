@@ -144,6 +144,11 @@ local Settings = {
     ESPEnabled     = true,
     ESPBoxes       = true,
     ESPNames       = true,
+    ESPHealth      = true,
+    ESPHeldItem    = true,
+    ItemESPEnabled = true,
+    GunESPEnabled  = true,
+    ItemESPMaxDistance = 100000,
     Chams          = false,
     Skeleton       = false,
     ShowTracer     = true,
@@ -186,17 +191,20 @@ local crosshairLines, watermarkText = {}, nil
 local fpsEMA = 0
 local frameAliveCache, framePlayers = {}, Players:GetPlayers()
 local lastOnTargetTime, lastOnTargetPlayer = 0, nil
-local InvisibilityActive, InvisibilityBusy, BindingInvisibilityKey = false, false, false
-local InvisibilityChar, InvisibilityWarning = nil, nil
-local InvisibilityParts = {}
-local InvisibilityPreviousSubject, InvisibilityPreviousCameraOffset = nil, nil
+local Invis = {
+    active = false, busy = false, bindingKey = false,
+    char = nil, warning = nil, parts = {},
+    previousSubject = nil, previousCameraOffset = nil,
+    toggleBtn = nil, keyBtn = nil, statusLabel = nil,
+}
 local ScreenGui, MainFrame, HighlightFolder, TracerLine, FOVCircle
 local PartBtn, SensBtn, HOffBtn, PrioBtn, BulletBtn
 local FilterBtn, DeadzoneBtn
 local HybridBtn, CloseBoostBtn
 local FOVSliderUpdate
 local StickinessBtn, StickyTimeBtn, StickyFOVBtn, SwitchDelayBtn
-local InvisibilityToggleBtn, InvisibilityKeyBtn, InvisibilityStatusLabel
+-- Invisibility UI references are stored in Invis.
+local ItemRangeBtn
 local SaveBtn, LoadBtn
  
 --═════════════════════════════════════════════════════════════--
@@ -338,18 +346,6 @@ end
 --═════════════════════════════════════════════════════════════--
  
 local TriggerProfiles = {
-    sniper  = { delay = 0.35, fov = 14, hold = false, maxRange = 500,
-                part = "Head", burst = nil, reaction = {0.04, 0.10} },
-    smg     = { delay = 0.04, fov = 30, hold = true, maxRange = 100,
-                part = "HumanoidRootPart", burst = { count = 8, pause = 0.30 }, reaction = {0.02, 0.06} },
-    shotgun = { delay = 0.40, fov = 40, hold = false, maxRange = 35,
-                part = "HumanoidRootPart", burst = nil, reaction = {0.03, 0.08} },
-    rifle   = { delay = 0.07, fov = 22, hold = true, maxRange = 200,
-                part = "Hybrid", burst = { count = 6, pause = 0.25 }, reaction = {0.02, 0.06} },
-    pistol  = { delay = 0.12, fov = 18, hold = false, maxRange = 150,
-                part = "Head", burst = nil, reaction = {0.03, 0.08} },
-    knife   = { delay = 0.20, fov = 35, hold = false, maxRange = 12,
-                part = "HumanoidRootPart", burst = nil, reaction = {0.02, 0.05} },
     default = { delay = 0.06, fov = 20, hold = true, maxRange = 200,
                 part = "Hybrid", burst = { count = 7, pause = 0.25 }, reaction = {0.02, 0.06} },
 }
@@ -387,43 +383,12 @@ end
 --  Weapon detection
 --═════════════════════════════════════════════════════════════--
  
-local WeaponOrder = {"sniper", "smg", "shotgun", "rifle", "pistol", "knife"}
+local WeaponOrder = {"Shinjuku 1988"}
  
 local WeaponProfiles = {
-    sniper = {
-        patterns = {"sniper", "awp", "scope", "barrett", "m24", "mosin",
-                    "intervention", "musket", "railgun", "dmr", "marksman"},
-        override = { AimPart = "Head", Sensitivity = 0.30, FOVRadius = 600,
-                     DynamicSens = false, Prediction = true },
-    },
-    smg = {
-        patterns = {"smg", "uzi", "mp5", "mp7", "mp9", "p90", "mac10", "vector",
-                    "tec9", "sten", "bizon", "tmp"},
-        override = { AimPart = "HumanoidRootPart", Sensitivity = 0.70, FOVRadius = 300,
-                     DynamicSens = true, CloseBoost = 3.5 },
-    },
-    shotgun = {
-        patterns = {"shotgun", "pump", "shot", "coach", "sawed", "sawn",
-                    "trench", "spas", "m1014"},
-        override = { AimPart = "HumanoidRootPart", Sensitivity = 0.60, FOVRadius = 250,
-                     DynamicSens = true, CloseBoost = 4.0 },
-    },
-    rifle = {
-        patterns = {"ak47", "ak-47", "m4a1", "m4-", "ar15", "famas", "aug",
-                    "rifle", "galil", "scar", "groza", "m16", "f2000"},
-        override = { AimPart = "Hybrid", Sensitivity = 0.50, FOVRadius = 400,
-                     DynamicSens = true, CloseBoost = 2.5 },
-    },
-    pistol = {
-        patterns = {"pistol", "glock", "deagle", "desert", "usp", "revolver",
-                    "handgun", "colt", "1911", "m9", "p250"},
-        override = { AimPart = "Head", Sensitivity = 0.55, FOVRadius = 350,
-                     DynamicSens = true, CloseBoost = 3.0 },
-    },
-    knife = {
-        patterns = {"knife", "blade", "dagger", "machete", "sword", "bayonet", "melee"},
-        override = { AimPart = "HumanoidRootPart", Sensitivity = 0.90, FOVRadius = 200,
-                     DynamicSens = true, VeryCloseBoost = 6.0 },
+    ["Shinjuku 1988"] = {
+        patterns = {"shinjuku 1988"},
+        override = { AimPart = "Hybrid", DynamicSens = true, Prediction = true },
     },
 }
  
@@ -502,7 +467,8 @@ end
 --═════════════════════════════════════════════════════════════--
  
 local BOOL_KEYS = {"Prediction", "SnapMode", "StickyAim", "StickyHoldLock", "WallCheck", "TeamCheck",
-    "ESPEnabled", "ESPBoxes", "ESPNames", "ShowTracer", "ShowFOV", "ShowCrosshair",
+    "ESPEnabled", "ESPBoxes", "ESPNames", "ESPHealth", "ESPHeldItem",
+    "ItemESPEnabled", "GunESPEnabled", "ShowTracer", "ShowFOV", "ShowCrosshair",
     "ShowWatermark", "DebugMode", "DynamicSens", "Triggerbot", "TriggerHold",
     "TriggerBurst", "RCS", "AutoWeapon", "QuickSwitch", "HitboxExpand",
     "Backtrack", "Chams", "Skeleton", "AutoBhop"}
@@ -540,6 +506,7 @@ local function ValidateSettings()
     if not IsNum(S.HybridRange) or S.HybridRange <= 0 then S.HybridRange = 30 end
     ClampSetting("HitboxMult", 1, 10, 3.0)
     ClampSetting("BacktrackMS", 50, 500, 150)
+    ClampSetting("ItemESPMaxDistance", 50, 100000, 100000)
     ClampSetting("RCSStrength", 0.5, 10, 2.0)
     ClampSetting("CrosshairGap", 0, 50, 4)
     ClampSetting("CrosshairLength", 1, 100, 8)
@@ -1194,52 +1161,55 @@ local function GetR6Character()
 end
  
 local function SetInvisibilityStatus(text, color)
-    if InvisibilityStatusLabel then
-        InvisibilityStatusLabel.Text = text
-        InvisibilityStatusLabel.TextColor3 = color or Color3.fromRGB(180, 180, 180)
+    if Invis.statusLabel then
+        color = color or Color3.fromRGB(180, 180, 180)
+        if Invis.statusLabel.Text ~= text then Invis.statusLabel.Text = text end
+        if Invis.statusLabel.TextColor3 ~= color then Invis.statusLabel.TextColor3 = color end
     end
 end
  
 local function UpdateInvisibilityUI()
-    if InvisibilityToggleBtn then
-        InvisibilityToggleBtn.Text = InvisibilityActive and "Invisibility: ON" or "Invisibility: OFF"
-        InvisibilityToggleBtn.BackgroundColor3 = InvisibilityActive and COLOR_ON or COLOR_OFF
+    if Invis.toggleBtn then
+        Invis.toggleBtn.Text = Invis.active and "Invisibility: ON" or "Invisibility: OFF"
+        Invis.toggleBtn.BackgroundColor3 = Invis.active and COLOR_ON or COLOR_OFF
     end
-    if InvisibilityKeyBtn then
-        InvisibilityKeyBtn.Text = BindingInvisibilityKey
+    if Invis.keyBtn then
+        Invis.keyBtn.Text = Invis.bindingKey
             and "Press a key... (Esc = cancel)"
             or ("Invis Key: " .. Settings.InvisibilityKey.Name)
     end
 end
  
 local function RestoreInvisibility()
-    for part, transparency in pairs(InvisibilityParts) do
-        if part and part.Parent and part.Transparency == 0.5 then
-            part.Transparency = transparency
-        end
+    for part, transparency in pairs(Invis.parts) do
+        pcall(function()
+            if part and part.Parent and part.Transparency == 0.5 then
+                part.Transparency = transparency
+            end
+        end)
     end
-    table.clear(InvisibilityParts)
+    table.clear(Invis.parts)
  
     local cam = workspace.CurrentCamera
     local char = LocalPlayer.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if cam then
-        if InvisibilityPreviousSubject and InvisibilityPreviousSubject.Parent then
-            cam.CameraSubject = InvisibilityPreviousSubject
+        if Invis.previousSubject and Invis.previousSubject.Parent then
+            cam.CameraSubject = Invis.previousSubject
         elseif hum then
             cam.CameraSubject = hum
         end
     end
-    if hum and InvisibilityPreviousCameraOffset then
-        hum.CameraOffset = InvisibilityPreviousCameraOffset
+    if hum and Invis.previousCameraOffset then
+        hum.CameraOffset = Invis.previousCameraOffset
     end
-    InvisibilityPreviousSubject, InvisibilityPreviousCameraOffset = nil, nil
-    if InvisibilityWarning then InvisibilityWarning.Visible = false end
+    Invis.previousSubject, Invis.previousCameraOffset = nil, nil
+    if Invis.warning then Invis.warning.Visible = false end
 end
  
 local function SetInvisibility(enabled)
     enabled = enabled and true or false
-    if enabled == InvisibilityActive then return InvisibilityActive end
+    if enabled == Invis.active then return Invis.active end
  
     if enabled then
         local char, hum, root = GetR6Character()
@@ -1248,17 +1218,17 @@ local function SetInvisibility(enabled)
             UpdateInvisibilityUI()
             return false
         end
-        InvisibilityChar = char
+        Invis.char = char
         local cam = workspace.CurrentCamera
-        InvisibilityPreviousSubject = cam and cam.CameraSubject or nil
-        InvisibilityPreviousCameraOffset = hum.CameraOffset
-        InvisibilityActive = true
+        Invis.previousSubject = cam and cam.CameraSubject or nil
+        Invis.previousCameraOffset = hum.CameraOffset
+        Invis.active = true
         if cam then cam.CameraSubject = root end
         SetInvisibilityStatus("Invisible while grounded. Airborne = visible.", COLOR_ON)
     else
-        InvisibilityActive = false
+        Invis.active = false
         RestoreInvisibility()
-        InvisibilityChar = nil
+        Invis.char = nil
         if GetR6Character() then
             SetInvisibilityStatus("Ready. R6 only; use your keybind to toggle.")
         else
@@ -1266,13 +1236,13 @@ local function SetInvisibility(enabled)
         end
     end
     UpdateInvisibilityUI()
-    return InvisibilityActive
+    return Invis.active
 end
  
 local function ApplyInvisibilityFrame()
-    if not InvisibilityActive then return end
+    if not Invis.active then return end
     local char, hum, root = GetR6Character()
-    if not char or char ~= InvisibilityChar then
+    if not char or char ~= Invis.char then
         SetInvisibility(false)
         SetInvisibilityStatus("Invisibility stopped: character changed or is not R6.", TARGET_RED)
         return
@@ -1281,7 +1251,7 @@ local function ApplyInvisibilityFrame()
     if not cam then return end
  
     local airborne = hum.FloorMaterial == Enum.Material.Air
-    if InvisibilityWarning then InvisibilityWarning.Visible = airborne end
+    if Invis.warning then Invis.warning.Visible = airborne end
     if airborne then
         SetInvisibilityStatus("You are visible while airborne!", TARGET_RED)
     else
@@ -1306,7 +1276,7 @@ local function ApplyInvisibilityFrame()
     track:Destroy()
     animation:Destroy()
  
-    if not InvisibilityActive then
+    if not Invis.active then
         RestoreInvisibility()
         return
     end
@@ -1317,8 +1287,8 @@ local function ApplyInvisibilityFrame()
     end
     for _, part in ipairs(char:GetDescendants()) do
         if part:IsA("BasePart") and part.Transparency ~= 1 then
-            if InvisibilityParts[part] == nil then
-                InvisibilityParts[part] = part.Transparency
+            if Invis.parts[part] == nil then
+                Invis.parts[part] = part.Transparency
             end
             part.Transparency = 0.5
         end
@@ -1326,10 +1296,10 @@ local function ApplyInvisibilityFrame()
 end
  
 local function InvisibilityHeartbeat()
-    if not InvisibilityActive or InvisibilityBusy then return end
-    InvisibilityBusy = true
+    if not Invis.active or Invis.busy then return end
+    Invis.busy = true
     local ok, err = pcall(ApplyInvisibilityFrame)
-    InvisibilityBusy = false
+    Invis.busy = false
     if not ok then
         SetInvisibility(false)
         ReportError("Invisibility stopped: " .. tostring(err))
@@ -1361,8 +1331,23 @@ HighlightFolder = Instance.new("Folder")
 HighlightFolder.Name = "RL_Highlights"
 HighlightFolder.Parent = ScreenGui
  
+Invis.warning = Instance.new("TextLabel")
+Invis.warning.Name = "InvisibilityWarning"
+Invis.warning.AnchorPoint = Vector2.new(0.5, 0.5)
+Invis.warning.Position = UDim2.new(0.5, 0, 0.78, 0)
+Invis.warning.Size = UDim2.new(0, 300, 0, 36)
+Invis.warning.BackgroundTransparency = 1
+Invis.warning.Text = "YOU ARE VISIBLE WHILE AIRBORNE"
+Invis.warning.TextColor3 = TARGET_RED
+Invis.warning.TextStrokeTransparency = 0
+Invis.warning.Font = Enum.Font.GothamBold
+Invis.warning.TextSize = 20
+Invis.warning.Visible = false
+Invis.warning.ZIndex = 10
+Invis.warning.Parent = ScreenGui
+ 
 MainFrame = Instance.new("Frame")
-MainFrame.Size = UDim2.new(0, 300, 0, 520)
+MainFrame.Size = UDim2.new(0, 340, 0, 520)
 MainFrame.Position = UDim2.new(0.03, 0, 0.10, 0)
 MainFrame.BackgroundColor3 = Color3.fromRGB(16, 16, 16)
 MainFrame.BorderSizePixel = 0
@@ -1433,6 +1418,42 @@ CloseButton.TextSize = 13
 CloseButton.Parent = TitleBar
 do local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 3) c.Parent = CloseButton end
 CloseButton.MouseButton1Click:Connect(function() MainFrame.Visible = false end)
+
+-- Fifth in-game side button. The existing GUI is left unchanged.
+local MiphaSideButton = Instance.new("TextButton")
+MiphaSideButton.Name = "MiphaSideButton"
+MiphaSideButton.Size = UDim2.new(0, 102, 0, 88)
+MiphaSideButton.Position = UDim2.new(0, 14, 0, 495)
+MiphaSideButton.BackgroundColor3 = Color3.fromRGB(145, 145, 145)
+MiphaSideButton.BackgroundTransparency = 0.25
+MiphaSideButton.BorderSizePixel = 0
+MiphaSideButton.AutoButtonColor = false
+MiphaSideButton.Text = "Mipha"
+MiphaSideButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+MiphaSideButton.Font = Enum.Font.GothamBold
+MiphaSideButton.TextScaled = true
+MiphaSideButton.ZIndex = 20
+MiphaSideButton.Parent = ScreenGui
+
+local MiphaButtonCorner = Instance.new("UICorner")
+MiphaButtonCorner.CornerRadius = UDim.new(0, 12)
+MiphaButtonCorner.Parent = MiphaSideButton
+
+local MiphaButtonStroke = Instance.new("UIStroke")
+MiphaButtonStroke.Color = Color3.fromRGB(190, 0, 0)
+MiphaButtonStroke.Thickness = 3
+MiphaButtonStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+MiphaButtonStroke.LineJoinMode = Enum.LineJoinMode.Round
+MiphaButtonStroke.Parent = MiphaSideButton
+
+local MiphaButtonTextLimit = Instance.new("UITextSizeConstraint")
+MiphaButtonTextLimit.MaxTextSize = 36
+MiphaButtonTextLimit.MinTextSize = 1
+MiphaButtonTextLimit.Parent = MiphaSideButton
+
+MiphaSideButton.MouseButton1Click:Connect(function()
+    MainFrame.Visible = not MainFrame.Visible
+end)
  
 local TabBar = Instance.new("Frame")
 TabBar.Size = UDim2.new(1, -8, 0, 26)
@@ -1458,7 +1479,7 @@ end
  
 local function CreatePage(name, order)
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(0.20, -4, 1, 0)
+    btn.Size = UDim2.new(1 / 6, -4, 1, 0)
     btn.LayoutOrder = order
     btn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
     btn.TextColor3 = Color3.fromRGB(225, 225, 225)
@@ -1492,8 +1513,9 @@ end
 CreatePage("Aim", 1)
 CreatePage("Sticky", 2)
 CreatePage("Combat", 3)
-CreatePage("Visuals", 4)
-CreatePage("Other", 5)
+CreatePage("Invis", 4)
+CreatePage("Visuals", 5)
+CreatePage("Other", 6)
 SelectPage("Aim")
  
 -- Sürükleme
@@ -1564,6 +1586,7 @@ local function SyncAllToggles()
     if StickyTimeBtn then StickyTimeBtn.Text = string.format("Sticky Time: %.2fs", Settings.StickyTime) end
     if StickyFOVBtn then StickyFOVBtn.Text = string.format("Sticky FOV: %.2fx", Settings.StickyFOV) end
     if SwitchDelayBtn then SwitchDelayBtn.Text = string.format("Switch Delay: %.2fs", Settings.StickySwitchDelay) end
+    UpdateInvisibilityUI()
 end
  
 local function StyleButton(btn, color)
@@ -1724,8 +1747,8 @@ end
  
 local SectionPages = {
     AIM = "Aim", TRIGGER = "Combat", WEAPON = "Combat",
-    ["STICKY AIM"] = "Sticky", VISUALS = "Visuals",
-    UTILITY = "Other", CONFIG = "Other",
+    ["STICKY AIM"] = "Sticky", INVISIBILITY = "Invis",
+    VISUALS = "Visuals", UTILITY = "Other", CONFIG = "Other",
 }
  
 local function CreateSection(text)
@@ -1822,6 +1845,31 @@ CreateSection("WEAPON")
 CreateToggle("AutoWeapon", "Auto Weapon")
 CreateToggle("QuickSwitch", "Quick Switch")
  
+CreateSection("INVISIBILITY")
+Invis.toggleBtn = CreateButton("Invisibility: OFF", function()
+    SetInvisibility(not Invis.active)
+end)
+Invis.keyBtn = CreateButton("Invis Key: " .. Settings.InvisibilityKey.Name, function()
+    Invis.bindingKey = true
+    UpdateInvisibilityUI()
+end)
+Invis.statusLabel = Instance.new("TextLabel")
+Invis.statusLabel.Size = UDim2.new(1, -4, 0, 58)
+Invis.statusLabel.LayoutOrder = NextOrder()
+Invis.statusLabel.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+Invis.statusLabel.TextColor3 = Color3.fromRGB(180, 180, 180)
+Invis.statusLabel.TextWrapped = true
+Invis.statusLabel.Font = Enum.Font.SourceSans
+Invis.statusLabel.TextSize = 13
+Invis.statusLabel.Parent = ScrollFrame
+do local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 3) c.Parent = Invis.statusLabel end
+if GetR6Character() then
+    SetInvisibilityStatus("Ready. R6 only; use your keybind to toggle.")
+else
+    SetInvisibilityStatus("R6 only. Your current character is not compatible.", TARGET_RED)
+end
+UpdateInvisibilityUI()
+ 
 CreateSection("VISUALS")
 CreateToggle("ESPEnabled", "ESP")
 CreateToggle("ESPBoxes", "ESP Boxes")
@@ -1856,6 +1904,8 @@ local function SerializeConfig()
             safe[key] = value
         elseif t == "Color3" then
             safe[key] = { __type = "Color3", R = value.R, G = value.G, B = value.B }
+        elseif t == "EnumItem" then
+            safe[key] = { __type = "EnumItem", EnumType = tostring(value.EnumType), Name = value.Name }
         end
     end
     return safe
@@ -1865,6 +1915,10 @@ local function DeserializeValue(value)
     if type(value) == "table" then
         if value.__type == "Inf" then return math.huge end
         if value.__type == "NegInf" then return -math.huge end
+        if value.__type == "EnumItem" and type(value.EnumType) == "string" and type(value.Name) == "string" then
+            local ok, item = pcall(function() return Enum[value.EnumType][value.Name] end)
+            if ok then return item end
+        end
         if value.__type == "Color3" then
             local r = type(value.R) == "number" and math.clamp(value.R, 0, 1) or 0
             local g = type(value.G) == "number" and math.clamp(value.G, 0, 1) or 0
@@ -2007,7 +2061,8 @@ end
  
 local function UpdateESP(esp, player, char, cam, camPos)
     if not esp then return end
-    if not Settings.ESPEnabled or not (Settings.ESPBoxes or Settings.ESPNames) then
+    local showText = Settings.ESPNames or Settings.ESPHealth or Settings.ESPHeldItem
+    if not Settings.ESPEnabled or not (Settings.ESPBoxes or showText) then
         SetESPVisible(esp, false, false)
         return
     end
@@ -2024,11 +2079,28 @@ local function UpdateESP(esp, player, char, cam, camPos)
     elseif esp.Box then
         esp.Box.Visible = false
     end
-    if Settings.ESPNames and esp.Name then
+    if showText and esp.Name then
         local root = char:FindFirstChild("HumanoidRootPart")
-        if root then
-            esp.Name.Text = string.format("%s [%d]", player.Name, math.floor((root.Position - camPos).Magnitude))
-            esp.Name.Position = Vector2.new(x + w / 2, y - 16)
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        local lines = {}
+        if Settings.ESPNames and root then
+            lines[#lines + 1] = string.format("%s [%dm]", player.Name, math.floor((root.Position - camPos).Magnitude))
+        end
+        if Settings.ESPHealth then
+            if hum then
+                lines[#lines + 1] = string.format("HP: %d/%d", math.floor(math.max(0, hum.Health) + 0.5), math.floor(hum.MaxHealth + 0.5))
+            else
+                lines[#lines + 1] = "HP: ?"
+            end
+        end
+        if Settings.ESPHeldItem then
+            local tool = char:FindFirstChildOfClass("Tool")
+            lines[#lines + 1] = "Holding: " .. (tool and tool.Name or "None")
+        end
+        if #lines > 0 then
+            esp.Name.Text = table.concat(lines, "\n")
+            esp.Name.Position = Vector2.new(x + w / 2, y - (#lines * 15 + 4))
+            esp.Name.Color = (player == LockedTarget) and Settings.ESPTargetColor or Color3.fromRGB(255, 255, 255)
             esp.Name.Visible = true
         else
             esp.Name.Visible = false
@@ -2050,8 +2122,44 @@ end
 --  Input events
 --═════════════════════════════════════════════════════════════--
  
+table.insert(Connections, RunService.Heartbeat:Connect(InvisibilityHeartbeat))
+table.insert(Connections, LocalPlayer.CharacterAdded:Connect(function(char)
+    if Invis.active then SetInvisibility(false) else RestoreInvisibility() end
+    Invis.char = nil
+    table.clear(Invis.parts)
+    task.spawn(function()
+        char:WaitForChild("Humanoid", 5)
+        char:WaitForChild("HumanoidRootPart", 5)
+        if isCleaned or LocalPlayer.Character ~= char then return end
+        if GetR6Character() then
+            SetInvisibilityStatus("Ready. R6 only; use your keybind to toggle.")
+        else
+            SetInvisibilityStatus("R6 only. Your current character is not compatible.", TARGET_RED)
+        end
+        UpdateInvisibilityUI()
+    end)
+end))
+ 
 table.insert(Connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if Invis.bindingKey then
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            if input.KeyCode == Enum.KeyCode.Escape then
+                Invis.bindingKey = false
+                SetInvisibilityStatus("Keybind change cancelled.")
+            elseif input.KeyCode ~= Enum.KeyCode.Unknown then
+                UserChangedSetting("InvisibilityKey", input.KeyCode)
+                Invis.bindingKey = false
+                SetInvisibilityStatus("Invisibility key set to " .. input.KeyCode.Name .. ".", COLOR_ON)
+            end
+            UpdateInvisibilityUI()
+        end
+        return
+    end
     if gameProcessed then return end
+    if input.KeyCode == Settings.InvisibilityKey then
+        SetInvisibility(not Invis.active)
+        return
+    end
     if input.UserInputType == Settings.LockKey then
         if mousemoverel then
             IsAiming = true
@@ -2090,7 +2198,7 @@ table.insert(Connections, UserInputService.InputEnded:Connect(function(input)
         local wasFiring = IsFiring
         IsFiring = false
         lastCamPitchAngle, lastTotalIntendedY, rcsAccum = nil, 0, 0
-        if wasFiring and Settings.QuickSwitch and currentWeaponType == "sniper" then
+        if wasFiring and Settings.QuickSwitch and currentWeaponType == "Shinjuku 1988" then
             task.spawn(function()
                 task.wait(0.05)
                 if isCleaned then return end
@@ -2462,6 +2570,8 @@ local BIND_NAME = "MiphasExploiterToucher_" .. HttpService:GenerateGUID(false)
 local function Cleanup()
     if isCleaned then return end
     isCleaned = true
+    SetInvisibility(false)
+    Invis.bindingKey = false
     if triggerHolding then
         triggerHolding = false
         pcall(SendRelease)
