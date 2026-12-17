@@ -50,7 +50,7 @@ local isCleaned = false
 --  Constants
 --═════════════════════════════════════════════════════════════--
  
-local CONFIG_VERSION           = 33
+local CONFIG_VERSION           = 35
 local CONFIG_FILE              = "ratlock_config.json"
  
 local TARGET_SCAN_SECONDS      = 0.04
@@ -395,9 +395,19 @@ do
         A.prevAutoRotate = hum.AutoRotate
         pcall(function() hum.AutoRotate = false end)
 
-        -- [fly compat] when the fly is mid-air it owns the movers, so create
-        -- ours parked; the loop hands control over on its first tick.
-        local parkNow = env.MiphaFly and env.MiphaFly.Active and env.MiphaFly.Airborne
+        -- [fly compat v35] when the fly is about to own the body (airborne or
+        -- taking off this frame) create ours parked; the fly loop hands the
+        -- dodge/spin to its LinearVelocity/AlignOrientation movers.
+        local flyNow = env.MiphaFly
+        local parkNow = false
+        if flyNow and flyNow.Active then
+            if type(flyNow.IsAirborneIntent) == "function" then
+                local okI, intent = pcall(flyNow.IsAirborneIntent, hum)
+                parkNow = okI and intent == true
+            else
+                parkNow = flyNow.Airborne == true
+            end
+        end
 
         local gyro = Instance.new("BodyGyro")
         gyro.Name = "MiphaAntiAimGyro"
@@ -506,14 +516,27 @@ do
             A.spinYaw = yaw
             A.flyOffset = strafeVec
 
-            -- While the fly is airborne its movers own the root; park ours so the
-            -- two BodyVelocities cannot fight (that is what broke the lift).
+            -- [fly compat v35] while the fly is owning the body its
+            -- LinearVelocity (translation) + AlignOrientation (yaw) run the
+            -- strafe + spin we computed above, so park our BodyVelocity and
+            -- BodyGyro instead of letting the two mover sets fight. Both sides
+            -- ask Fly.IsAirborneIntent, so the handoff happens on the same
+            -- frame as take-off / touchdown (no one-frame double mover).
             local flyMod = env.MiphaFly
-            if flyMod and flyMod.Active and flyMod.Airborne then
+            local flyOwns = false
+            if flyMod and flyMod.Active then
+                if type(flyMod.IsAirborneIntent) == "function" then
+                    local okI, intent = pcall(flyMod.IsAirborneIntent, liveHum)
+                    flyOwns = okI and intent == true
+                else
+                    flyOwns = flyMod.Airborne == true
+                end
+            end
+            if flyOwns then
                 A.assist = true
-                A.gyro.MaxTorque = Vector3.zero
-                A.vel.MaxForce = Vector3.zero
-                A.vel.Velocity = Vector3.zero
+                if A.gyro.MaxTorque ~= Vector3.zero then A.gyro.MaxTorque = Vector3.zero end
+                if A.vel.MaxForce ~= Vector3.zero then A.vel.MaxForce = Vector3.zero end
+                if A.vel.Velocity ~= Vector3.zero then A.vel.Velocity = Vector3.zero end
                 return
             end
             A.assist = false
@@ -1175,7 +1198,163 @@ local function IsTeammate(player, forceCheck)
     end
     return false
 end
- 
+
+--═════════════════════════════════════════════════════════════--
+--  Whitelist [v35]: per-player allowlist for AIM and ESP
+--  Entries[userId] = { aim = bool, esp = bool, name = string }
+--  As soon as one player is flagged the filter becomes active for that
+--  channel: AIM only locks flagged players, ESP only draws flagged players.
+--═════════════════════════════════════════════════════════════--
+
+local Whitelist = {
+    Entries = {},
+    HasAim = false, HasEsp = false, AimCount = 0, EspCount = 0,
+    Selected = nil, Open = false, Gui = nil, Cards = {},
+    RefreshUI = nil, OnChanged = nil,
+}
+
+function Whitelist.Recount()
+    -- only players currently in the server count: if every whitelisted player
+    -- has left, the filter switches back off until one of them rejoins.
+    local aimN, espN = 0, 0
+    for id, e in pairs(Whitelist.Entries) do
+        local p = Players:GetPlayerByUserId(id)
+        if p and p ~= LocalPlayer then
+            if e.aim then aimN = aimN + 1 end
+            if e.esp then espN = espN + 1 end
+        end
+    end
+    Whitelist.AimCount, Whitelist.EspCount = aimN, espN
+    Whitelist.HasAim, Whitelist.HasEsp = aimN > 0, espN > 0
+end
+
+function Whitelist.Entry(player)
+    if not player then return nil end
+    return Whitelist.Entries[player.UserId]
+end
+
+function Whitelist.CanAim(player)
+    if not Whitelist.HasAim then return true end
+    local e = player and Whitelist.Entries[player.UserId]
+    return e ~= nil and e.aim == true
+end
+
+function Whitelist.CanESP(player)
+    if not Whitelist.HasEsp then return true end
+    local e = player and Whitelist.Entries[player.UserId]
+    return e ~= nil and e.esp == true
+end
+
+function Whitelist.AfterChange()
+    Whitelist.Recount()
+    -- drop any lock that is no longer allowed by the aim whitelist
+    if LockedTarget and not Whitelist.CanAim(LockedTarget) then
+        LockedTarget = nil
+        lockInvalidSince = nil
+    end
+    if lastOnTargetPlayer and not Whitelist.CanAim(lastOnTargetPlayer) then
+        lastOnTargetPlayer = nil
+    end
+    if SilentAim.Target and not Whitelist.CanAim(SilentAim.Target) then
+        SilentAim.Target = nil
+    end
+    if SilentAim.UpdateStatus then pcall(SilentAim.UpdateStatus) end
+    if Whitelist.RefreshUI then pcall(Whitelist.RefreshUI) end
+end
+
+function Whitelist.SetMode(player, field, value)
+    if not player or player == LocalPlayer then return end
+    local id = player.UserId
+    local e = Whitelist.Entries[id]
+    if value then
+        if not e then
+            e = { aim = false, esp = false, name = player.DisplayName or player.Name }
+            Whitelist.Entries[id] = e
+        end
+        e[field] = true
+        e.name = player.DisplayName or player.Name
+    elseif e then
+        e[field] = false
+        if not e.aim and not e.esp then Whitelist.Entries[id] = nil end
+    end
+    Whitelist.AfterChange()
+end
+
+function Whitelist.ToggleMode(player, field)
+    local e = Whitelist.Entry(player)
+    local cur = (e and e[field] == true) or false
+    Whitelist.SetMode(player, field, not cur)
+end
+
+function Whitelist.SetBoth(player)
+    if not player or player == LocalPlayer then return end
+    local e = Whitelist.Entry(player)
+    if e and e.aim and e.esp then
+        Whitelist.Entries[player.UserId] = nil
+        Whitelist.AfterChange()
+        return
+    end
+    if not e then
+        e = { aim = false, esp = false, name = player.DisplayName or player.Name }
+        Whitelist.Entries[player.UserId] = e
+    end
+    e.aim, e.esp = true, true
+    Whitelist.AfterChange()
+end
+
+function Whitelist.Clear(player)
+    if not player then return end
+    if Whitelist.Entries[player.UserId] then
+        Whitelist.Entries[player.UserId] = nil
+        Whitelist.AfterChange()
+    end
+end
+
+function Whitelist.Export()
+    local out = {}
+    for id, e in pairs(Whitelist.Entries) do
+        if e.aim or e.esp then
+            out[#out + 1] = { id = id, name = e.name or "", aim = e.aim == true, esp = e.esp == true }
+        end
+    end
+    return out
+end
+
+function Whitelist.Import(list)
+    local entries = {}
+    if type(list) == "table" then
+        for _, item in ipairs(list) do
+            if type(item) == "table" and type(item.id) == "number" then
+                local aim, esp = item.aim == true, item.esp == true
+                if aim or esp then
+                    entries[item.id] = {
+                        aim = aim, esp = esp,
+                        name = type(item.name) == "string" and item.name or "",
+                    }
+                end
+            end
+        end
+    end
+    Whitelist.Entries = entries
+    Whitelist.AfterChange()
+end
+
+Whitelist.Recount()
+
+-- keep the whitelist counts UI in sync as players join/leave (entries persist
+-- across rejoins, but the filter only counts players currently in the server)
+table.insert(Connections, Players.PlayerAdded:Connect(function(p)
+    if p ~= LocalPlayer then
+        Whitelist.AfterChange()
+    end
+end))
+table.insert(Connections, Players.PlayerRemoving:Connect(function(p)
+    if Whitelist.Selected == p then Whitelist.Selected = nil end
+    task.defer(function()
+        if not isCleaned then Whitelist.AfterChange() end
+    end)
+end))
+
 --═════════════════════════════════════════════════════════════--
 --  Aim part
 --═════════════════════════════════════════════════════════════--
@@ -1596,7 +1775,8 @@ local function GetNearestPlayer(cam, refX, refY)
     local fov = GetEffectiveFOVRadius()
     local best, bestScore = nil, math.huge
     for _, player in ipairs(framePlayers) do
-        if player ~= LocalPlayer and not IsTeammate(player) and IsAliveF(player) then
+        if player ~= LocalPlayer and not IsTeammate(player)
+            and IsAliveF(player) and Whitelist.CanAim(player) then
             local sd, part, wd = ScreenDistOf(player, cam, camPos, refX, refY)
             if sd and sd <= fov then
                 if not Settings.WallCheck
@@ -1626,7 +1806,8 @@ local function FindTriggerTarget(cam, refX, refY, profile)
     local res = CastRay(ray.Origin, ray.Direction * 3000, baseFilter)
     if res and res.Instance then
         local p = GetCharacterOwner(res.Instance)
-        if p and p ~= LocalPlayer and not IsTeammate(p) and IsAliveF(p) then
+        if p and p ~= LocalPlayer and not IsTeammate(p) and IsAliveF(p)
+            and Whitelist.CanAim(p) then
             local root = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
             if root and (root.Position - camPos).Magnitude <= profile.maxRange then
                 return p
@@ -1639,7 +1820,8 @@ local function FindTriggerTarget(cam, refX, refY, profile)
         local fovPx = profile.fov * GetResScale(cam)
         local bestP, bestD = nil, math.huge
         for _, p in ipairs(framePlayers) do
-            if p ~= LocalPlayer and not IsTeammate(p) and IsAliveF(p) then
+            if p ~= LocalPlayer and not IsTeammate(p) and IsAliveF(p)
+                and Whitelist.CanAim(p) then
                 local char = p.Character
                 local root = char and char:FindFirstChild("HumanoidRootPart")
                 if root then
@@ -1684,7 +1866,8 @@ local function TriggerStep(cam, now, refX, refY)
     if target then
         lastOnTargetTime, lastOnTargetPlayer = now, target   -- sadece GERÇEK tespit zamanı yeniler
     elseif lastOnTargetPlayer and (now - lastOnTargetTime) < STICKY_TARGET_SECONDS
-        and IsAliveF(lastOnTargetPlayer) and not IsTeammate(lastOnTargetPlayer) then
+        and IsAliveF(lastOnTargetPlayer) and not IsTeammate(lastOnTargetPlayer)
+        and Whitelist.CanAim(lastOnTargetPlayer) then
         target = lastOnTargetPlayer                           -- sticky: zamanı YENİLEMEZ
     end
  
@@ -1949,7 +2132,7 @@ Invis.warning.ZIndex = 10
 Invis.warning.Parent = ScreenGui
  
 MainFrame = Instance.new("Frame")
-MainFrame.Size = UDim2.new(0, 340, 0, 520)
+MainFrame.Size = UDim2.new(0, 340, 0, 540)
 MainFrame.Position = UDim2.new(0.03, 0, 0.10, 0)
 MainFrame.BackgroundColor3 = Settings.PanelColor
 MainFrame.BorderSizePixel = 0
@@ -2090,27 +2273,45 @@ task.spawn(function()
     end))
 end)
  
-UITheme.TabBar = Instance.new("ScrollingFrame")
-UITheme.TabBar.Size = UDim2.new(1, -8, 0, 26)
+-- [v35] tab list: compact two-row pill grid with a sliding accent highlight
+UITheme.TabColumns = 5
+UITheme.TabRowStep = 25 -- pixel offset between the two tab rows
+UITheme.TabButtonSize = UDim2.new(0.2, -4, 0, 23)
+UITheme.TabBar = Instance.new("Frame")
+UITheme.TabBar.Name = "TabBar"
+UITheme.TabBar.Size = UDim2.new(1, -8, 0, 52)
 UITheme.TabBar.Position = UDim2.new(0, 4, 0, 32)
-UITheme.TabBar.BackgroundTransparency = 1
+UITheme.TabBar.BackgroundColor3 = Settings.ButtonColor
+UITheme.TabBar.BackgroundTransparency = 0.25
 UITheme.TabBar.BorderSizePixel = 0
-UITheme.TabBar.ScrollBarThickness = 3
-UITheme.TabBar.ScrollBarImageColor3 = Color3.fromRGB(90, 90, 90)
-UITheme.TabBar.CanvasSize = UDim2.new(0, 0, 0, 0)
-UITheme.TabBar.AutomaticCanvasSize = Enum.AutomaticSize.X
-UITheme.TabBar.ScrollingDirection = Enum.ScrollingDirection.X
-UITheme.TabBar.ClipsDescendants = true
 UITheme.TabBar.Parent = MainFrame
-UITheme.TabLayout = Instance.new("UIListLayout")
-UITheme.TabLayout.FillDirection = Enum.FillDirection.Horizontal
-UITheme.TabLayout.SortOrder = Enum.SortOrder.LayoutOrder
-UITheme.TabLayout.Padding = UDim.new(0, 4)
-UITheme.TabLayout.Parent = UITheme.TabBar
+do local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 6) c.Parent = UITheme.TabBar end
+
+UITheme.TabHighlight = Instance.new("Frame")
+UITheme.TabHighlight.Name = "TabHighlight"
+UITheme.TabHighlight.Size = UITheme.TabButtonSize
+UITheme.TabHighlight.Position = UDim2.new(0, 2, 0, 2)
+UITheme.TabHighlight.BackgroundColor3 = Settings.AccentColor
+UITheme.TabHighlight.BorderSizePixel = 0
+UITheme.TabHighlight.ZIndex = 1
+UITheme.TabHighlight.Parent = UITheme.TabBar
+do local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 4) c.Parent = UITheme.TabHighlight end
+do
+    local g = Instance.new("UIGradient")
+    g.Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(255, 255, 255))
+    g.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0.72),
+        NumberSequenceKeypoint.new(0.5, 0.25),
+        NumberSequenceKeypoint.new(1, 0.05),
+    })
+    g.Rotation = 90
+    g.Parent = UITheme.TabHighlight
+end
+
 do
     local accentLine = Instance.new("Frame")
     accentLine.Size = UDim2.new(1, 0, 0, 1)
-    accentLine.Position = UDim2.new(0, 0, 0, 59)
+    accentLine.Position = UDim2.new(0, 0, 0, 87)
     accentLine.BackgroundColor3 = Settings.AccentColor
     accentLine.BackgroundTransparency = 0.55
     accentLine.BorderSizePixel = 0
@@ -2118,42 +2319,111 @@ do
     UITheme.DividerLine = accentLine
 end
  
-local Pages, TabButtons = {}, {}
+local Pages, TabButtons, TabOrder = {}, {}, {}
 local ScrollFrame
+local PAGE_POSITION = UDim2.new(0, 4, 0, 91)
  
-local function SelectPage(name)
+local function TabSlot(order)
+    local col = (order - 1) % UITheme.TabColumns
+    local row = math.floor((order - 1) / UITheme.TabColumns)
+    -- x: column scale + 2px margin, y: PIXEL offset (2px top margin + row step)
+    return UDim2.new(col * 0.2, 2, 0, 2 + row * UITheme.TabRowStep)
+end
+ 
+local function SelectPage(name, instant)
+    if not Pages[name] then return end
+    local changed = UITheme.CurrentPage ~= name
     UITheme.CurrentPage = name
-    for pageName, page in pairs(Pages) do page.Visible = pageName == name end
-    for pageName, btn in pairs(TabButtons) do
-        btn.BackgroundColor3 = pageName == name and Settings.AccentColor or Settings.ButtonColor
-    end
     ScrollFrame = Pages[name]
+    for pageName, page in pairs(Pages) do
+        page.Visible = pageName == name
+    end
+    for pageName, btn in pairs(TabButtons) do
+        local active = pageName == name
+        btn.TextColor3 = active and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(168, 168, 168)
+        btn.BackgroundTransparency = 1
+    end
+    local order = TabOrder[name] or 1
+    local target = TabSlot(order)
+    local hi = UITheme.TabHighlight
+    if hi then
+        if changed and not instant and UITheme.Ready then
+            hi.Position = TabSlot(TabOrder[UITheme.LastPage] or order)
+            TweenService:Create(hi, TweenInfo.new(0.20, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                Position = target,
+            }):Play()
+        else
+            hi.Position = target
+        end
+    end
+    local page = Pages[name]
+    if changed and not instant and UITheme.Ready then
+        page.Position = PAGE_POSITION + UDim2.new(0, 14, 0, 0)
+        TweenService:Create(page, TweenInfo.new(0.18, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+            Position = PAGE_POSITION,
+        }):Play()
+    else
+        page.Position = PAGE_POSITION
+    end
+    UITheme.LastPage = name
 end
  
 local function CreatePage(name, order)
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(0, 46, 1, 0)
-    btn.LayoutOrder = order
-    btn.BackgroundColor3 = Settings.ButtonColor
-    btn.TextColor3 = Color3.fromRGB(225, 225, 225)
-    btn.Text = name:upper()
+    btn.Name = "Tab_" .. name
+    btn.Size = UITheme.TabButtonSize
+    btn.Position = TabSlot(order)
+    btn.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    btn.BackgroundTransparency = 1
+    btn.BorderSizePixel = 0
+    btn.TextColor3 = Color3.fromRGB(168, 168, 168)
+    btn.Text = name == "AntiAim" and "ANTI AIM" or name:upper()
     btn.Font = Enum.Font.SourceSansBold
-    btn.TextSize = 8
+    btn.TextSize = 10
+    btn.TextScaled = true
+    btn.AutoButtonColor = false
+    btn.ZIndex = 2
     btn.Parent = UITheme.TabBar
-    do local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 3) c.Parent = btn end
+    do local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 4) c.Parent = btn end
+    do
+        local sc = Instance.new("UITextSizeConstraint")
+        sc.MaxTextSize = 10
+        sc.MinTextSize = 6
+        sc.Parent = btn
+    end
     btn.MouseButton1Click:Connect(function() SelectPage(name) end)
     table.insert(Connections, btn.MouseEnter:Connect(function()
-        if UITheme.CurrentPage ~= name then btn.BackgroundColor3 = Color3.fromRGB(26, 26, 26) end
+        if UITheme.CurrentPage == name then return end
+        TweenService:Create(btn, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            TextColor3 = Color3.fromRGB(238, 238, 238),
+            BackgroundTransparency = 0.86,
+        }):Play()
     end))
     table.insert(Connections, btn.MouseLeave:Connect(function()
-        if UITheme.CurrentPage ~= name then btn.BackgroundColor3 = Settings.ButtonColor end
+        if UITheme.CurrentPage == name then return end
+        TweenService:Create(btn, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            TextColor3 = Color3.fromRGB(168, 168, 168),
+            BackgroundTransparency = 1,
+        }):Play()
+    end))
+    table.insert(Connections, btn.MouseButton1Down:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.07, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            BackgroundTransparency = 0.72,
+        }):Play()
+    end))
+    table.insert(Connections, btn.MouseButton1Up:Connect(function()
+        if UITheme.CurrentPage == name then return end
+        TweenService:Create(btn, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            BackgroundTransparency = 1,
+        }):Play()
     end))
     TabButtons[name] = btn
+    TabOrder[name] = order
  
     local page = Instance.new("ScrollingFrame")
     page.Name = name .. "Page"
-    page.Size = UDim2.new(1, -8, 1, -68)
-    page.Position = UDim2.new(0, 4, 0, 64)
+    page.Size = UDim2.new(1, -8, 1, -95)
+    page.Position = PAGE_POSITION
     page.BackgroundTransparency = 1
     page.ScrollBarThickness = 4
     page.ScrollBarImageColor3 = Color3.fromRGB(90, 90, 90)
@@ -2169,17 +2439,18 @@ local function CreatePage(name, order)
     Pages[name] = page
 end
  
+-- Row 1: combat / visuals. Row 2: mobility / character / misc.
 CreatePage("Aim", 1)
-CreatePage("Sticky", 2)
-CreatePage("Silent", 3)
-CreatePage("Invis", 4)
+CreatePage("Silent", 2)
+CreatePage("Sticky", 3)
+CreatePage("AntiAim", 4)
 CreatePage("Visuals", 5)
-CreatePage("Fish", 6)
-CreatePage("Fly", 7)
-CreatePage("AntiAim", 8)
+CreatePage("Fly", 6)
+CreatePage("Movement", 7)
+CreatePage("Invis", 8)
 CreatePage("Cosmetic", 9)
-CreatePage("Movement", 10)
-SelectPage("Aim")
+CreatePage("Fish", 10)
+SelectPage("Aim", true)
  
 -- Sürükleme
 local isDragging, dragStart, frameStart = false, nil, nil
@@ -2260,6 +2531,7 @@ local function SyncAllToggles()
         pcall(function() env.MiphaCosmetic.ApplyAll() end)
     end
     UpdateInvisibilityUI()
+    if Whitelist.UpdateLabels then Whitelist.UpdateLabels() end
     UITheme.Apply()
 end
  
@@ -2273,6 +2545,31 @@ local function StyleButton(btn, color)
     btn.AutoButtonColor = true
     btn.Parent = ScrollFrame
     local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 3) c.Parent = btn
+    -- [v35] hover accent glow + press flash shared by every menu button
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Settings.AccentColor
+    stroke.Thickness = 1.2
+    stroke.Transparency = 1
+    stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    stroke.Parent = btn
+    UITheme.ButtonStrokes = UITheme.ButtonStrokes or {}
+    table.insert(UITheme.ButtonStrokes, stroke)
+    btn.MouseEnter:Connect(function()
+        TweenService:Create(stroke, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Transparency = 0.15,
+        }):Play()
+    end)
+    btn.MouseLeave:Connect(function()
+        TweenService:Create(stroke, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Transparency = 1,
+        }):Play()
+    end)
+    btn.MouseButton1Down:Connect(function()
+        btn.BackgroundTransparency = 0.3
+        TweenService:Create(btn, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            BackgroundTransparency = 0,
+        }):Play()
+    end)
 end
  
 local function CreateToggle(settingKey, labelText)
@@ -2570,8 +2867,18 @@ function UITheme.Apply()
         meta.Swatch.BackgroundColor3 = color
     end
     for _, label in ipairs(UITheme.Sections) do label.TextColor3 = accent end
+    if UITheme.TabBar then
+        UITheme.TabBar.BackgroundColor3 = Settings.ButtonColor
+    end
+    if UITheme.TabHighlight then
+        UITheme.TabHighlight.BackgroundColor3 = accent
+    end
     for name, btn in pairs(TabButtons) do
-        btn.BackgroundColor3 = name == UITheme.CurrentPage and accent or Settings.ButtonColor
+        btn.TextColor3 = name == UITheme.CurrentPage and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(168, 168, 168)
+        btn.BackgroundTransparency = 1
+    end
+    for _, stroke in ipairs(UITheme.ButtonStrokes or {}) do
+        stroke.Color = accent
     end
     for btn in pairs(ButtonRegistry) do
         if btn.Parent then UpdateButtonVisual(btn) end
@@ -2593,6 +2900,7 @@ function UITheme.Apply()
     end
     UITheme.UpdateAimKey()
     UpdateInvisibilityUI()
+    if Whitelist.RefreshUI then pcall(Whitelist.RefreshUI) end
 end
  
 function UITheme.CycleAccent()
@@ -2646,8 +2954,498 @@ local function FlashText(btn, text, restore)
     end)
 end
  
+--═════════════════════════════════════════════════════════════--
+--  Whitelist window [v35]: separate GUI, player grid + AIM/ESP actions
+--═════════════════════════════════════════════════════════════--
+
+do
+    local WI = {
+        Cards = {}, BasePos = UDim2.new(0.5, -215, 0.5, -202),
+        Token = 0, Dragging = false, DragStart = nil, WinStart = nil,
+    }
+    Whitelist.UI = WI
+
+    local function MakeLabel(parent, text, pos, size, textSize, bold, color)
+        local lbl = Instance.new("TextLabel")
+        lbl.BackgroundTransparency = 1
+        lbl.Position = pos
+        lbl.Size = size
+        lbl.Text = text
+        lbl.TextColor3 = color or Color3.fromRGB(215, 215, 215)
+        lbl.Font = bold and Enum.Font.SourceSansBold or Enum.Font.SourceSans
+        lbl.TextSize = textSize
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextTruncate = Enum.TextTruncate.AtEnd
+        lbl.Parent = parent
+        return lbl
+    end
+
+    local function MakeActionButton(parent, text, pos, size)
+        local btn = Instance.new("TextButton")
+        btn.Size = size
+        btn.Position = pos
+        btn.BackgroundColor3 = Settings.ButtonColor
+        btn.BackgroundTransparency = 0.35
+        btn.BorderSizePixel = 0
+        btn.Text = text
+        btn.TextColor3 = Color3.fromRGB(225, 225, 225)
+        btn.Font = Enum.Font.SourceSansBold
+        btn.TextSize = 12
+        btn.AutoButtonColor = false
+        btn.Parent = parent
+        local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 4) c.Parent = btn
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Settings.AccentColor
+        stroke.Thickness = 1.2
+        stroke.Transparency = 0.65
+        stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        stroke.Parent = btn
+        return btn, stroke
+    end
+
+    local function ModeText(aim, esp)
+        if aim and esp then return "AIM + ESP" end
+        if aim then return "AIM" end
+        if esp then return "ESP" end
+        return "Not whitelisted"
+    end
+
+    local function ModeColor(aim, esp)
+        if aim and esp then return Color3.fromRGB(120, 230, 160) end
+        if aim then return Color3.fromRGB(255, 150, 110) end
+        if esp then return Color3.fromRGB(110, 205, 255) end
+        return Color3.fromRGB(130, 130, 130)
+    end
+
+    local function CurrentSelection()
+        local sel = Whitelist.Selected
+        if sel and sel.Parent == Players then return sel end
+        return nil
+    end
+
+    local function RefreshCards()
+        local seen, list = {}, {}
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer then list[#list + 1] = p end
+        end
+        table.sort(list, function(a, b)
+            return (a.DisplayName or a.Name):lower() < (b.DisplayName or b.Name):lower()
+        end)
+        local accent = Settings.AccentColor
+        for order, p in ipairs(list) do
+            seen[p] = true
+            local card = WI.Cards[p]
+            if not card or not card.Button or not card.Button.Parent then
+                local btn = Instance.new("TextButton")
+                btn.Name = "Card_" .. p.UserId
+                btn.Text = ""
+                btn.AutoButtonColor = false
+                btn.BorderSizePixel = 0
+                btn.BackgroundColor3 = Settings.ButtonColor
+                btn.Parent = WI.Scroll
+                local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 6) c.Parent = btn
+                local stroke = Instance.new("UIStroke")
+                stroke.Color = accent
+                stroke.Thickness = 1.2
+                stroke.Transparency = 0.85
+                stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+                stroke.Parent = btn
+                local nameLbl = MakeLabel(btn, "", UDim2.new(0, 8, 0, 6), UDim2.new(1, -16, 0, 16), 12, true, Color3.fromRGB(238, 238, 238))
+                local userLbl = MakeLabel(btn, "", UDim2.new(0, 8, 0, 22), UDim2.new(1, -16, 0, 13), 10, false, Color3.fromRGB(140, 140, 140))
+                local statusLbl = MakeLabel(btn, "", UDim2.new(0, 8, 0, 37), UDim2.new(1, -16, 0, 14), 10, true, Color3.fromRGB(140, 140, 140))
+                card = { Button = btn, Stroke = stroke, Name = nameLbl, User = userLbl, Status = statusLbl }
+                WI.Cards[p] = card
+                table.insert(Connections, btn.MouseButton1Click:Connect(function()
+                    if Whitelist.Selected == p then
+                        Whitelist.Selected = nil -- tapping the selected card again deselects
+                    else
+                        Whitelist.Selected = p
+                    end
+                    Whitelist.RefreshUI()
+                end))
+                table.insert(Connections, btn.MouseEnter:Connect(function()
+                    if Whitelist.Selected ~= p then
+                        TweenService:Create(stroke, TweenInfo.new(0.12), { Transparency = 0.35 }):Play()
+                        TweenService:Create(btn, TweenInfo.new(0.12), {
+                            BackgroundColor3 = Settings.ButtonColor:Lerp(Settings.AccentColor, 0.12),
+                        }):Play()
+                    end
+                end))
+                table.insert(Connections, btn.MouseLeave:Connect(function()
+                    if Whitelist.Selected ~= p then
+                        TweenService:Create(stroke, TweenInfo.new(0.14), { Transparency = 0.85 }):Play()
+                        TweenService:Create(btn, TweenInfo.new(0.14), { BackgroundColor3 = Settings.ButtonColor }):Play()
+                    end
+                end))
+            end
+            local btn = card.Button
+            btn.LayoutOrder = order
+            btn.Visible = true
+            local e = Whitelist.Entries[p.UserId]
+            local aimOn = e ~= nil and e.aim == true
+            local espOn = e ~= nil and e.esp == true
+            local selected = Whitelist.Selected == p
+            card.Name.Text = p.DisplayName or p.Name
+            card.User.Text = "@" .. p.Name
+            card.Status.Text = ModeText(aimOn, espOn)
+            card.Status.TextColor3 = ModeColor(aimOn, espOn)
+            card.Stroke.Color = accent
+            card.Stroke.Thickness = selected and 2 or 1.2
+            card.Stroke.Transparency = selected and 0 or (aimOn or espOn) and 0.35 or 0.85
+            card.Button.BackgroundColor3 = selected and accent:Lerp(Settings.ButtonColor, 0.72)
+                or (aimOn or espOn) and accent:Lerp(Settings.ButtonColor, 0.86)
+                or Settings.ButtonColor
+        end
+        for p, card in pairs(WI.Cards) do
+            if not seen[p] then
+                if card.Button then pcall(function() card.Button:Destroy() end) end
+                WI.Cards[p] = nil
+            end
+        end
+        local sel = Whitelist.Selected
+        if sel and sel.Parent ~= Players then Whitelist.Selected = nil end
+        if WI.Empty then WI.Empty.Visible = #list == 0 end
+    end
+
+    function Whitelist.UpdateLabels()
+        local text = string.format("Whitelist: %d AIM / %d ESP", Whitelist.AimCount, Whitelist.EspCount)
+        if Whitelist.AimTabBtn then Whitelist.AimTabBtn.Text = text end
+        if not (Whitelist.Gui and WI.Window and WI.Summary) then return end
+        if Whitelist.HasAim or Whitelist.HasEsp then
+            WI.Summary.Text = string.format(
+                "AIM: %s (%d)   •   ESP: %s (%d)",
+                Whitelist.HasAim and "whitelist only" or "all players", Whitelist.AimCount,
+                Whitelist.HasEsp and "whitelist only" or "all players", Whitelist.EspCount)
+        else
+            WI.Summary.Text = "Whitelist empty — aiming and ESP include all players."
+        end
+    end
+
+    function Whitelist.RefreshUI()
+        Whitelist.UpdateLabels()
+        if not (Whitelist.Gui and WI.Window) then return end
+        local accent = Settings.AccentColor
+        local win = WI.Window
+        win.BackgroundColor3 = Settings.PanelColor
+        WI.Stroke.Color = accent
+        WI.TitleBar.BackgroundColor3 = accent
+        WI.TitleStrip.BackgroundColor3 = accent
+        WI.Scroll.BackgroundColor3 = Settings.ButtonColor
+        WI.Detail.BackgroundColor3 = Settings.ButtonColor
+        WI.DetailStroke.Color = accent
+        WI.Summary.TextColor3 = Color3.fromRGB(175, 175, 175)
+        WI.CloseButton.BackgroundColor3 = Color3.fromRGB(55, 35, 35)
+
+        RefreshCards()
+
+        local sel = CurrentSelection()
+        local e = sel and Whitelist.Entries[sel.UserId] or nil
+        local aimOn = e ~= nil and e.aim == true
+        local espOn = e ~= nil and e.esp == true
+        local valid = sel ~= nil
+
+        if valid then
+            WI.DetailName.Text = string.format("%s  (@%s)", sel.DisplayName or sel.Name, sel.Name)
+            WI.DetailName.TextColor3 = Color3.fromRGB(245, 245, 245)
+            WI.DetailMode.Text = "Whitelist " .. (sel.DisplayName or sel.Name) .. " for:  " .. ModeText(aimOn, espOn)
+            WI.DetailMode.TextColor3 = ModeColor(aimOn, espOn)
+        else
+            WI.DetailName.Text = "No player selected"
+            WI.DetailName.TextColor3 = Color3.fromRGB(215, 215, 215)
+            WI.DetailMode.Text = "Click a player card above, then choose AIM, ESP or AIM + ESP."
+            WI.DetailMode.TextColor3 = Color3.fromRGB(150, 150, 150)
+        end
+
+        local function StyleAction(btn, stroke, on, enabled, bgOverride)
+            btn.Active = enabled
+            btn:SetAttribute("On", on)
+            btn:SetAttribute("BaseTransparency", on and 0.1 or 0.35)
+            btn.BackgroundColor3 = bgOverride or (on and accent or Settings.ButtonColor)
+            btn.BackgroundTransparency = on and 0.1 or 0.35
+            btn.TextColor3 = not enabled and Color3.fromRGB(100, 100, 100)
+                or (on and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(220, 220, 220))
+            stroke.Color = accent
+            stroke.Transparency = not enabled and 1 or (on and 0.1 or 0.65)
+        end
+        StyleAction(WI.AimBtn, WI.AimStroke, aimOn, valid)
+        StyleAction(WI.EspBtn, WI.EspStroke, espOn, valid)
+        StyleAction(WI.BothBtn, WI.BothStroke, aimOn and espOn, valid)
+        local canRemove = valid and e ~= nil
+        StyleAction(WI.ClearBtn, WI.ClearStroke, false, canRemove, canRemove and Color3.fromRGB(60, 28, 28) or nil)
+    end
+
+    function Whitelist.Build()
+        if Whitelist.Gui then return end
+        local parent = GuiRoot or LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if not parent then return end
+
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "MiphaWhitelistGui"
+        gui.ResetOnSpawn = false
+        gui.DisplayOrder = 1000
+        gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        gui.Parent = parent
+        Whitelist.Gui = gui
+
+        local win = Instance.new("Frame")
+        win.Name = "WhitelistWindow"
+        win.Size = UDim2.new(0, 430, 0, 404)
+        win.Position = WI.BasePos
+        win.BackgroundColor3 = Settings.PanelColor
+        win.BorderSizePixel = 0
+        win.ClipsDescendants = true
+        win.Visible = false
+        win.Parent = gui
+        WI.Window = win
+        do local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 8) c.Parent = win end
+
+        local winStroke = Instance.new("UIStroke")
+        winStroke.Color = Settings.AccentColor
+        winStroke.Thickness = 1.5
+        winStroke.Transparency = 0.1
+        winStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        winStroke.LineJoinMode = Enum.LineJoinMode.Round
+        winStroke.Parent = win
+        WI.Stroke = winStroke
+
+        local scale = Instance.new("UIScale")
+        scale.Scale = 1
+        scale.Parent = win
+        WI.Scale = scale
+
+        -- title bar
+        local title = Instance.new("Frame")
+        title.Name = "TitleBar"
+        title.Size = UDim2.new(1, 0, 0, 30)
+        title.BackgroundColor3 = Settings.AccentColor
+        title.BorderSizePixel = 0
+        title.Parent = win
+        WI.TitleBar = title
+        MakeLabel(title, "WHITELIST  •  AIM + ESP", UDim2.new(0, 12, 0, 0), UDim2.new(1, -48, 1, 0), 13, true, Color3.fromRGB(255, 255, 255))
+        do
+            local strip = Instance.new("Frame")
+            strip.Size = UDim2.new(1, 0, 0, 8)
+            strip.Position = UDim2.new(0, 0, 1, -8)
+            strip.BackgroundColor3 = Settings.AccentColor
+            strip.BorderSizePixel = 0
+            strip.Parent = title
+            WI.TitleStrip = strip
+        end
+        local close = Instance.new("TextButton")
+        close.Size = UDim2.new(0, 22, 0, 20)
+        close.Position = UDim2.new(1, -28, 0, 5)
+        close.BackgroundColor3 = Color3.fromRGB(55, 35, 35)
+        close.BorderSizePixel = 0
+        close.Text = "X"
+        close.TextColor3 = Color3.fromRGB(235, 235, 235)
+        close.Font = Enum.Font.SourceSansBold
+        close.TextSize = 12
+        close.AutoButtonColor = false
+        close.Parent = title
+        do local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 4) c.Parent = close end
+        WI.CloseButton = close
+        table.insert(Connections, close.MouseButton1Click:Connect(function() Whitelist.CloseWindow() end))
+        table.insert(Connections, close.MouseEnter:Connect(function()
+            TweenService:Create(close, TweenInfo.new(0.1), {
+                BackgroundColor3 = Settings.AccentColor:Lerp(Color3.new(1, 1, 1), 0.25),
+            }):Play()
+        end))
+        table.insert(Connections, close.MouseLeave:Connect(function()
+            TweenService:Create(close, TweenInfo.new(0.12), { BackgroundColor3 = Color3.fromRGB(55, 35, 35) }):Play()
+        end))
+
+        -- dragging
+        title.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                WI.Dragging = true
+                WI.DragStart = input.Position
+                WI.WinStart = win.Position
+            end
+        end)
+        table.insert(Connections, UserInputService.InputChanged:Connect(function(input)
+            if WI.Dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                local delta = input.Position - WI.DragStart
+                local startP = WI.WinStart
+                win.Position = UDim2.new(startP.X.Scale, startP.X.Offset + delta.X, startP.Y.Scale, startP.Y.Offset + delta.Y)
+                WI.BasePos = win.Position
+            end
+        end))
+        table.insert(Connections, UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                WI.Dragging = false
+            end
+        end))
+
+        WI.Summary = MakeLabel(win, "", UDim2.new(0, 12, 0, 36), UDim2.new(1, -24, 0, 16), 11, false, Color3.fromRGB(175, 175, 175))
+
+        local scroll = Instance.new("ScrollingFrame")
+        scroll.Name = "PlayerGrid"
+        scroll.Position = UDim2.new(0, 8, 0, 58)
+        scroll.Size = UDim2.new(1, -16, 0, 214)
+        scroll.BackgroundColor3 = Settings.ButtonColor
+        scroll.BackgroundTransparency = 0.45
+        scroll.BorderSizePixel = 0
+        scroll.ScrollBarThickness = 3
+        scroll.ScrollBarImageColor3 = Settings.AccentColor
+        scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+        scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        scroll.Parent = win
+        do local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 6) c.Parent = scroll end
+        WI.Scroll = scroll
+        local pad = Instance.new("UIPadding")
+        pad.PaddingTop = UDim.new(0, 6)
+        pad.PaddingBottom = UDim.new(0, 6)
+        pad.PaddingLeft = UDim.new(0, 6)
+        pad.PaddingRight = UDim.new(0, 6)
+        pad.Parent = scroll
+        local grid = Instance.new("UIGridLayout")
+        grid.CellSize = UDim2.new(0, 126, 0, 56)
+        grid.CellPadding = UDim2.new(0, 6, 0, 6)
+        grid.SortOrder = Enum.SortOrder.LayoutOrder
+        grid.HorizontalAlignment = Enum.HorizontalAlignment.Left
+        grid.Parent = scroll
+        WI.Grid = grid
+
+        WI.Empty = MakeLabel(win, "No other players in this server.", UDim2.new(0, 8, 0, 150), UDim2.new(1, -16, 0, 24), 12, false, Color3.fromRGB(140, 140, 140))
+        WI.Empty.TextXAlignment = Enum.TextXAlignment.Center
+        WI.Empty.Visible = false
+        WI.Empty.ZIndex = 4
+
+        -- detail / actions
+        local detail = Instance.new("Frame")
+        detail.Name = "Detail"
+        detail.Position = UDim2.new(0, 8, 1, -124)
+        detail.Size = UDim2.new(1, -16, 0, 112)
+        detail.BackgroundColor3 = Settings.ButtonColor
+        detail.BackgroundTransparency = 0.25
+        detail.BorderSizePixel = 0
+        detail.Parent = win
+        do local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 6) c.Parent = detail end
+        local dStroke = Instance.new("UIStroke")
+        dStroke.Color = Settings.AccentColor
+        dStroke.Thickness = 1
+        dStroke.Transparency = 0.7
+        dStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        dStroke.Parent = detail
+        WI.Detail = detail
+        WI.DetailStroke = dStroke
+
+        WI.DetailName = MakeLabel(detail, "No player selected", UDim2.new(0, 10, 0, 8), UDim2.new(1, -20, 0, 18), 13, true, Color3.fromRGB(240, 240, 240))
+        WI.DetailMode = MakeLabel(detail, "Click a player card above, then choose AIM, ESP or AIM + ESP.", UDim2.new(0, 10, 0, 27), UDim2.new(1, -20, 0, 16), 11, false, Color3.fromRGB(160, 160, 160))
+
+        local bw, bh, gap, baseX = 94, 28, 6, 10
+        local aimBtn, aimStroke = MakeActionButton(detail, "AIM", UDim2.new(0, baseX, 0, 62), UDim2.new(0, bw, 0, bh))
+        local espBtn, espStroke = MakeActionButton(detail, "ESP", UDim2.new(0, baseX + (bw + gap), 0, 62), UDim2.new(0, bw, 0, bh))
+        local bothBtn, bothStroke = MakeActionButton(detail, "AIM + ESP", UDim2.new(0, baseX + (bw + gap) * 2, 0, 62), UDim2.new(0, bw, 0, bh))
+        local clearBtn, clearStroke = MakeActionButton(detail, "Remove", UDim2.new(0, baseX + (bw + gap) * 3, 0, 62), UDim2.new(0, bw, 0, bh))
+        bothBtn.TextSize = 11
+        WI.AimBtn, WI.AimStroke = aimBtn, aimStroke
+        WI.EspBtn, WI.EspStroke = espBtn, espStroke
+        WI.BothBtn, WI.BothStroke = bothBtn, bothStroke
+        WI.ClearBtn, WI.ClearStroke = clearBtn, clearStroke
+
+        local function WireAction(btn, stroke)
+            table.insert(Connections, btn.MouseEnter:Connect(function()
+                if btn.Active then
+                    TweenService:Create(btn, TweenInfo.new(0.1), {
+                        BackgroundTransparency = 0, TextColor3 = Color3.fromRGB(255, 255, 255),
+                    }):Play()
+                    TweenService:Create(stroke, TweenInfo.new(0.1), { Transparency = 0 }):Play()
+                end
+            end))
+            table.insert(Connections, btn.MouseLeave:Connect(function()
+                if btn.Active then
+                    local base = btn:GetAttribute("BaseTransparency") or 0.35
+                    local on = btn:GetAttribute("On") == true
+                    TweenService:Create(btn, TweenInfo.new(0.14), { BackgroundTransparency = base }):Play()
+                    TweenService:Create(stroke, TweenInfo.new(0.14), { Transparency = on and 0.1 or 0.65 }):Play()
+                end
+            end))
+            table.insert(Connections, btn.MouseButton1Down:Connect(function()
+                if btn.Active then
+                    TweenService:Create(btn, TweenInfo.new(0.07), { BackgroundTransparency = 0.15 }):Play()
+                end
+            end))
+        end
+        WireAction(aimBtn, aimStroke)
+        WireAction(espBtn, espStroke)
+        WireAction(bothBtn, bothStroke)
+        WireAction(clearBtn, clearStroke)
+
+        table.insert(Connections, aimBtn.MouseButton1Click:Connect(function()
+            local sel = CurrentSelection()
+            if sel then Whitelist.ToggleMode(sel, "aim") end
+        end))
+        table.insert(Connections, espBtn.MouseButton1Click:Connect(function()
+            local sel = CurrentSelection()
+            if sel then Whitelist.ToggleMode(sel, "esp") end
+        end))
+        table.insert(Connections, bothBtn.MouseButton1Click:Connect(function()
+            local sel = CurrentSelection()
+            if sel then Whitelist.SetBoth(sel) end
+        end))
+        table.insert(Connections, clearBtn.MouseButton1Click:Connect(function()
+            local sel = CurrentSelection()
+            if sel then Whitelist.Clear(sel) end
+        end))
+
+        Whitelist.RefreshUI()
+    end
+
+    function Whitelist.OpenWindow()
+        Whitelist.Build()
+        if not (Whitelist.Gui and WI.Window) then return end
+        Whitelist.Open = true
+        WI.Token = WI.Token + 1
+        Whitelist.RefreshUI()
+        local win = WI.Window
+        win.Visible = true
+        win.Position = WI.BasePos + UDim2.new(0, 0, 0, 14)
+        WI.Scale.Scale = 0.90
+        TweenService:Create(win, TweenInfo.new(0.24, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+            Position = WI.BasePos,
+        }):Play()
+        TweenService:Create(WI.Scale, TweenInfo.new(0.26, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+            Scale = 1,
+        }):Play()
+    end
+
+    function Whitelist.CloseWindow()
+        if not (Whitelist.Gui and WI.Window) then return end
+        Whitelist.Open = false
+        WI.Token = WI.Token + 1
+        local token = WI.Token
+        local win = WI.Window
+        TweenService:Create(win, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+            Position = WI.BasePos + UDim2.new(0, 0, 0, 10),
+        }):Play()
+        TweenService:Create(WI.Scale, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+            Scale = 0.92,
+        }):Play()
+        task.delay(0.14, function()
+            if token == WI.Token and not Whitelist.Open and not isCleaned and win and win.Parent then
+                win.Visible = false
+                win.Position = WI.BasePos
+                WI.Scale.Scale = 1
+            end
+        end)
+    end
+
+    function Whitelist.ToggleWindow()
+        if Whitelist.Open then Whitelist.CloseWindow() else Whitelist.OpenWindow() end
+    end
+
+    function Whitelist.Refresh()
+        if Whitelist.Open then Whitelist.RefreshUI() end
+    end
+end
+ 
 CreateSection("AIM")
 CreateToggle("AimbotEnabled", "Aimbot")
+Whitelist.AimTabBtn = CreateButton("Whitelist: 0 AIM / 0 ESP", function()
+    Whitelist.ToggleWindow()
+end)
+Whitelist.UpdateLabels()
 PartBtn = CreateButton("Target: " .. Settings.AimPart, function()
     UserChangedSetting("AimPart", NextInCycle(VALID_PARTS, Settings.AimPart))
     PartBtn.Text = "Target: " .. Settings.AimPart
@@ -2808,6 +3606,11 @@ do
         -- [fly compat] true while the fly mover is driving the root; the
         -- anti-aim loop reads this to park its own movers mid-air.
         Airborne = false,
+        -- [anti-kick] health guard / staggered air-pulse bookkeeping
+        lastHealth = nil, lastPulse = 0, antiKickCount = 0, hoverBob = true,
+        -- [anti-kick v36] event-driven health guard state + force-ground pulse
+        healConn = nil, diedConn = nil, stateConn = nil, guardHum = nil,
+        healing = false,
         ToggleBtn = nil, SpeedBtn = nil, FollowBtn = nil, KeyBtn = nil,
     }
     local FLY_SPEEDS = { 8, 16, 24, 32, 50, 75, 100 }
@@ -2863,6 +3666,94 @@ do
         return direction
     end
 
+    -- [fly compat v35] single source of truth for "the fly mover owns the body
+    -- this frame". Anti-aim calls this too, so its BodyVelocity/BodyGyro park on
+    -- the exact same tick the LinearVelocity/AlignOrientation take over.
+    function Fly.IsAirborneIntent(hum)
+        if not Fly.Active then return false end
+        local grounded = false
+        if hum then
+            local okF, fm = pcall(function() return hum.FloorMaterial end)
+            grounded = (okF and fm or Enum.Material.Air) ~= Enum.Material.Air
+        end
+        local up = Fly.GuiUp or UserInputService:IsKeyDown(Enum.KeyCode.Space)
+            or UserInputService:IsKeyDown(Enum.KeyCode.E)
+        local down = Fly.GuiDown or UserInputService:IsKeyDown(Enum.KeyCode.LeftControl)
+            or UserInputService:IsKeyDown(Enum.KeyCode.Q)
+        return not grounded or up or down
+    end
+
+    -- [anti-kick v36] The game's timed air punishment is a two-step server
+    -- sequence: first Health is forced down to 1 while the body is in the air,
+    -- then a follow-up fall/lift kill lands ~1.3s later. Polling Health once per
+    -- Heartbeat is too slow (the server can go 1 -> 0 between two frames), so
+    -- the guard is event-driven on HealthChanged/Died/StateChanged: the instant
+    -- any of those fires while the fly owns the body, Health goes straight back
+    -- to MaxHealth before the second stage can read it.
+    local function FlyDisconnectGuards()
+        if Fly.healConn then pcall(function() Fly.healConn:Disconnect() end) Fly.healConn = nil end
+        if Fly.diedConn then pcall(function() Fly.diedConn:Disconnect() end) Fly.diedConn = nil end
+        if Fly.stateConn then pcall(function() Fly.stateConn:Disconnect() end) Fly.stateConn = nil end
+        Fly.guardHum = nil
+    end
+
+    local function FlyRestoreHealth(hum, revive)
+        if Fly.healing or not Fly.Active or not hum then return end
+        Fly.healing = true
+        Fly.antiKickCount = (Fly.antiKickCount or 0) + 1
+        pcall(function()
+            if hum.Health < hum.MaxHealth then
+                hum.Health = hum.MaxHealth
+            end
+            if revive then
+                local okS, st = pcall(function() return hum:GetState() end)
+                if not okS or st == Enum.HumanoidStateType.Dead then
+                    pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Running, true) end)
+                    pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+                end
+            end
+        end)
+        Fly.lastHealth = hum.Health
+        Fly.healing = false
+    end
+
+    local function FlyAttachGuards(hum)
+        FlyDisconnectGuards()
+        if not hum then return end
+        Fly.guardHum = hum
+        -- Event path: catches the HP -> 1 warning in the same replication step,
+        -- and a direct jump to 0 (Died) if the server skips the warning.
+        local okH, healthChanged = pcall(function() return hum.HealthChanged end)
+        if okH and healthChanged then
+            Fly.healConn = healthChanged:Connect(function(hp)
+                if Fly.healing or not Fly.Active then return end
+                if typeof(hp) == "number" and hp > 1 then return end
+                if Fly.Airborne or Fly.IsAirborneIntent(hum) then
+                    FlyRestoreHealth(hum, typeof(hp) == "number" and hp <= 0)
+                end
+            end)
+        end
+        local okD, died = pcall(function() return hum.Died end)
+        if okD and died then
+            Fly.diedConn = died:Connect(function()
+                if Fly.healing or not Fly.Active then return end
+                if Fly.Airborne or Fly.IsAirborneIntent(hum) then
+                    FlyRestoreHealth(hum, true)
+                end
+            end)
+        end
+        local okS, stateChanged = pcall(function() return hum.StateChanged end)
+        if okS and stateChanged then
+            Fly.stateConn = stateChanged:Connect(function(_, newState)
+                if Fly.healing or not Fly.Active then return end
+                if newState == Enum.HumanoidStateType.Dead
+                    and (Fly.Airborne or Fly.IsAirborneIntent(hum)) then
+                    FlyRestoreHealth(hum, true)
+                end
+            end)
+        end
+    end
+
     function Fly.UpdateUI()
         if Fly.ToggleBtn then
             Fly.ToggleBtn.Text = "Fly: " .. (Fly.Active and "ON" or "OFF")
@@ -2885,6 +3776,9 @@ do
         Fly.Active = false
         Fly.Airborne = false
         Fly.GuiUp, Fly.GuiDown = false, false
+        Fly.lastHealth, Fly.lastPulse = nil, 0
+        Fly.antiKickCount, Fly.healing = 0, false
+        FlyDisconnectGuards()
         if flyConn then pcall(function() flyConn:Disconnect() end) flyConn = nil end
         if flyVelocity then pcall(function() flyVelocity:Destroy() end) flyVelocity = nil end
         if flyGyro then pcall(function() flyGyro:Destroy() end) flyGyro = nil end
@@ -2957,6 +3851,21 @@ do
         Fly.Active = true
         Fly.UpdateUI()
 
+        -- [anti-kick] the air detector keys off Freefall; keep it disabled for
+        -- the whole flight and remember the HP baseline for the guard below.
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Freefall, false) end)
+        Fly.lastHealth = hum.Health
+        Fly.lastPulse = os.clock()
+        Fly.antiKickCount, Fly.healing = 0, false
+        -- [anti-kick v36] arm the event-driven health/Died/Dead guard on this
+        -- humanoid for the whole flight.
+        FlyAttachGuards(hum)
+        -- [fly compat] if anti-aim is enabled but its loop was stopped by a
+        -- respawn, bring it back so the dodge/spin can ride this fly.
+        if Settings.AntiAimEnabled and env.MiphaAntiAim and not env.MiphaAntiAim.active then
+            pcall(function() env.MiphaAntiAim.Start() end)
+        end
+
         flyConn = RunService.Heartbeat:Connect(function()
             if not Fly.Active then return end
             if not (flyVelocity and flyVelocity.Parent and flyGyro and flyGyro.Parent
@@ -2981,28 +3890,67 @@ do
                 or UserInputService:IsKeyDown(Enum.KeyCode.Q)
             local grounded = (liveHum and liveHum.FloorMaterial or Enum.Material.Air) ~= Enum.Material.Air
 
-            -- Walk-fly: on the ground the mover is off and you walk normally;
-            -- airborne the mover owns the motion (no input = hover, no fall).
-            if not grounded or up or down then
+            -- [anti-kick] the timed air punishment drops HP from full to 1 (and
+            -- then lifts/drops the body to finish with fall damage). Catch that
+            -- drop while the fly owns the body and put the health straight back
+            -- in the same replication step; the hover mover below is what stops
+            -- the follow-up fall.
+            if liveHum and liveHum ~= Fly.guardHum and not isCleaned then
+                FlyAttachGuards(liveHum)
+            end
+            if liveHum and (not grounded or Fly.Airborne) and Fly.lastHealth then
+                local hp = liveHum.Health
+                if hp <= 1 and hp < Fly.lastHealth then
+                    FlyRestoreHealth(liveHum, hp <= 0)
+                end
+            end
+            if liveHum then Fly.lastHealth = liveHum.Health end
+
+            -- Walk-fly: on the ground the mover is off and you walk normally
+            -- (anti-aim's BodyVelocity takes the dodge); airborne the
+            -- LinearVelocity owns the motion (no input = hover, no fall), and
+            -- anti-aim's spin + strafe ride on this mover + AlignOrientation.
+            if Fly.IsAirborneIntent(liveHum) then
                 Fly.Airborne = true
                 local flyVel = direction * Fly.Speed
-                -- [fly compat] anti-aim dodge rides on the fly's mover, so the
-                -- strafing mechanic keeps dodging aimbots mid-air.
+                -- [fly compat v35] anti-aim dodge rides on the fly's mover, so
+                -- the strafing mechanic keeps dodging aimbots mid-air.
                 local aa = env.MiphaAntiAim
                 if aa and aa.active and Settings.AntiAimEnabled then
                     flyVel += aa.flyOffset
                 end
+                -- [anti-kick] a body frozen dead-still in mid-air is its own
+                -- tell; a tiny vertical breath keeps hover velocity alive
+                -- without visibly moving the camera.
+                if Fly.hoverBob and not up and not down then
+                    flyVel += Vector3.new(0, math.sin(os.clock() * 3.2) * 0.75, 0)
+                end
                 flyVelocity.Enabled = true
                 flyVelocity.VectorVelocity = flyVel
                 -- [no-kick] the game treats Freefall as flying and kicks for it:
-                -- keep the humanoid reporting Running while the gyro carries the
-                -- body through the sky, and re-enable Freefall on Stop.
+                -- keep Freefall disabled and the humanoid reporting Running while
+                -- the mover carries the body through the sky.
                 if liveHum then
                     pcall(function() liveHum:SetStateEnabled(Enum.HumanoidStateType.Freefall, false) end)
-                    pcall(function() liveHum:ChangeState(Enum.HumanoidStateType.Running) end)
+                    -- [anti-kick v36] a server punishment can flip PlatformStand
+                    -- on to drop the body; keep the fly's physics authority.
+                    if liveHum.PlatformStand then
+                        pcall(function() liveHum.PlatformStand = false end)
+                    end
+                    local okState, st = pcall(function() return liveHum:GetState() end)
+                    if not okState or st ~= Enum.HumanoidStateType.Running then
+                        pcall(function() liveHum:ChangeState(Enum.HumanoidStateType.Running) end)
+                    end
+                    -- [anti-kick v36] no fake Landed pulse is sent from mid-air:
+                    -- the game's server-side FallDmg reacts to landings, and a
+                    -- synthetic touchdown high above the ground could itself be
+                    -- read as a huge fall. State is simply held at Running with
+                    -- Freefall disabled; the HealthChanged/Died guard is what
+                    -- defeats the timed HP->1 warning and the follow-up kill.
                 end
             else
                 Fly.Airborne = false
+                Fly.lastPulse = os.clock()
                 flyVelocity.Enabled = false
                 flyVelocity.VectorVelocity = Vector3.zero
             end
@@ -3340,6 +4288,8 @@ local function SerializeConfig()
             safe[key] = { __type = "EnumItem", EnumType = tostring(value.EnumType), Name = value.Name }
         end
     end
+    -- [v35] whitelist entries travel with the config
+    safe.__whitelist = Whitelist.Export()
     return safe
 end
  
@@ -3386,12 +4336,17 @@ UITheme.LoadBtn = CreateButton("Load Config", function()
                 if typeof(v) == typeof(Settings[key]) then Settings[key] = v end
             end
         end
+        Whitelist.Import(data.__whitelist)
         -- v27: the accent red was brightened; migrate old configs to the darker red.
         if fromVersion < 27 and Settings.AccentName == "Red" then
             Settings.AccentColor = Color3.fromRGB(140, 30, 38)
         end
         -- v33: silent aim leads moving targets by default (fixes runners escaping the shot).
         if fromVersion < 33 then
+            Settings.SilentAimPrediction = true
+        end
+        -- v34: gun-fire remote rewrite narrowed to FireEvent; keep prediction on.
+        if fromVersion < 34 then
             Settings.SilentAimPrediction = true
         end
         ValidateSettings()
@@ -3402,6 +4357,7 @@ UITheme.LoadBtn = CreateButton("Load Config", function()
     FlashText(UITheme.LoadBtn, ok and "Loaded!" or "Load failed", "Load Config")
 end)
 SelectPage("Aim")
+UITheme.Ready = true
 UITheme.Apply()
 UITheme.SetMenu(true)
  
@@ -3764,9 +4720,10 @@ local function IsLockStillValid(cam, camPos, refX, refY)
     if Settings.StickyAim and Settings.StickyHoldLock and IsAiming and t then
         -- Hold the same player until release, but let go immediately if they die
         -- or become a teammate so the lock never stays stuck on an invalid target.
-        return IsAliveF(t) and not IsTeammate(t)
+        return IsAliveF(t) and not IsTeammate(t) and Whitelist.CanAim(t)
     end
-    if not t or predictedBlocked or not IsAliveF(t) or IsTeammate(t) then
+    if not t or predictedBlocked or not IsAliveF(t) or IsTeammate(t)
+        or not Whitelist.CanAim(t) then
         lockInvalidSince = nil
         return false
     end
@@ -3796,7 +4753,8 @@ local function ScanTargets(cam, camPos, now, refX, refY, forced)
     lastTargetScan = now
     predictedBlocked = false
     if Settings.StickyAim and Settings.StickyHoldLock and IsAiming and LockedTarget
-        and IsAliveF(LockedTarget) and not IsTeammate(LockedTarget) then
+        and IsAliveF(LockedTarget) and not IsTeammate(LockedTarget)
+        and Whitelist.CanAim(LockedTarget) then
         return -- never replace a live held lock
     end
     local newTarget = GetNearestPlayer(cam, refX, refY)
@@ -3840,7 +4798,8 @@ local function AimStep(cam, camPos, now, dt, refX, refY)
     end
  
     local target = LockedTarget
-    if not (target and IsAliveF(target)) or IsTeammate(target) then return noTracer() end
+    if not (target and IsAliveF(target)) or IsTeammate(target)
+        or not Whitelist.CanAim(target) then return noTracer() end
     local char = target.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
     if not root then return noTracer() end
@@ -3985,7 +4944,7 @@ SilentAim.GetPing = function()
 end
 SilentAim.GetTargetPos = function()
     local target = SilentAim.Target
-    if not (target and IsAliveF(target)) then return nil end
+    if not (target and IsAliveF(target) and Whitelist.CanAim(target)) then return nil end
     local char = target.Character
     local part = SilentAim.ResolvePart(char)
     if not part then return nil end
@@ -3999,8 +4958,13 @@ SilentAim.GetTargetPos = function()
             if speed == math.huge or not IsNum(speed) or speed <= 0 then
                 speed = SILENT_BULLET_SPEED
             end
-            pos = SolveIntercept(pos, vel, cam.CFrame.Position, speed, true)
-            -- network latency: the server resolves the shot after roughly half the ping
+            -- lead from where the gun actually fires (the character), not the
+            -- camera, so the travel-time intercept is accurate at long range
+            local head = char:FindFirstChild("Head")
+            local origin = (head and head.Position) or root.Position
+            pos = SolveIntercept(pos, vel, origin, speed, true)
+            -- network latency: the server resolves the shot after the client's
+            -- view has already aged by roughly one ping
             if vel.Magnitude > 0.5 then
                 pos = pos + vel * SilentAim.GetPing()
             end
@@ -4019,7 +4983,7 @@ SilentAim.FindTarget = function(cam)
     local fov = Settings.SilentAimFOV * GetResScale(cam)
     local best, bestD = nil, math.huge
     for _, player in ipairs(framePlayers) do
-        if player ~= LocalPlayer and IsAliveF(player) then
+        if player ~= LocalPlayer and IsAliveF(player) and Whitelist.CanAim(player) then
             if not (Settings.SilentAimTeamCheck and IsTeammate(player, true)) then
                 local char = player.Character
                 local part = SilentAim.ResolvePart(char)
@@ -4162,6 +5126,42 @@ SilentAim.RewriteServerValue = function(value, hitPos, aimPos)
     end
     return nil
 end
+SilentAim.GetGunFireAim = function(remote, args, count)
+    if isCleaned or not (Settings.SilentAimEnabled and Settings.ServerAim and SilentAim.Target) then
+        return nil
+    end
+    if count < 3 or typeof(remote) ~= "Instance" or not remote:IsA("RemoteEvent") then
+        return nil
+    end
+    local hitPos, targetArg, targetPos = args[1], args[2], args[3]
+    if typeof(hitPos) ~= "Vector3" or typeof(targetPos) ~= "Vector3" then return nil end
+    if not (targetArg == nil or typeof(targetArg) == "Instance") then return nil end
+
+    -- [v34] only rewrite the gun fire call. The old catch-all hook rewrote every
+    -- RemoteEvent/RemoteFunction Vector3 near the crosshair, which could corrupt
+    -- unrelated game remotes and looked suspicious server-side. The gun's own
+    -- path is GunLocal.States.FiringState -> FireEvent:FireServer(hitPos, part,
+    -- targetPos), so only that shape/scope is touched now.
+    local targetChar = SilentAim.Target.Character
+    local targetPart = SilentAim.ResolvePart(targetChar)
+    if not (targetChar and targetPart) then return nil end
+    local remoteName = remote.Name
+    local inScope = remoteName == "FireEvent"
+    if not inScope then
+        local char = LocalPlayer.Character
+        inScope = (char ~= nil and remote:IsDescendantOf(char))
+            or (remote:GetFullName():find("GunSystem", 1, true) ~= nil)
+            or (remoteName:lower():find("fire", 1, true) ~= nil)
+    end
+    if not inScope then return nil end
+    -- the gun passes mouse.Target; only rewrite shots already aimed at the
+    -- locked character (or nil before a part is resolved).
+    if targetArg ~= nil and not targetArg:IsDescendantOf(targetChar) then return nil end
+
+    local aimPos = SilentAim.GetTargetPos()
+    if not aimPos then return nil end
+    return aimPos, targetPart
+end
 SilentAim.InstallServerHook = function()
     if SilentAim.ServerHookAttempted then return SilentAim.ServerHooked == true end
     SilentAim.ServerHookAttempted = true
@@ -4176,21 +5176,15 @@ SilentAim.InstallServerHook = function()
         oldNamecall = hookMeta(game, "__namecall", function(self, ...)
             if isCleaned then return oldNamecall(self, ...) end
             local method = getNamecall()
-            if method == "FireServer" or method == "InvokeServer" then
-                local hitPos, aimPos = SilentAim.GetServerAim()
-                if hitPos and aimPos and typeof(self) == "Instance"
-                    and (self:IsA("RemoteEvent") or self:IsA("RemoteFunction")) then
-                    local count = select("#", ...)
+            if method == "FireServer" then
+                local count = select("#", ...)
+                if count >= 3 then
                     local args = table.pack(...)
-                    local changed = false
-                    for i = 1, count do
-                        local newValue = SilentAim.RewriteServerValue(args[i], hitPos, aimPos)
-                        if newValue ~= nil then
-                            args[i] = newValue
-                            changed = true
-                        end
-                    end
-                    if changed then
+                    local okAim, aimPos, targetPart = pcall(SilentAim.GetGunFireAim, self, args, count)
+                    if okAim and aimPos then
+                        args[1] = aimPos
+                        args[2] = targetPart
+                        args[3] = aimPos
                         SilentAim.ServerRewrites = (SilentAim.ServerRewrites or 0) + 1
                         return oldNamecall(self, table.unpack(args, 1, count))
                     end
@@ -4329,6 +5323,12 @@ local function Step(dt)
     end
     SilentAim.UpdateVisuals(cam, refX, refY)
  
+    -- Whitelist window: keep player cards / modes fresh while it is open
+    if Whitelist.Open and now - (Whitelist.NextRefresh or 0) > 0.5 then
+        Whitelist.NextRefresh = now
+        pcall(Whitelist.Refresh)
+    end
+ 
     if now - lastToggleSync > TOGGLE_SYNC_SECONDS then
         lastToggleSync = now
         SyncAllToggles()
@@ -4368,7 +5368,8 @@ local function Step(dt)
     for _, player in ipairs(framePlayers) do
         if player ~= LocalPlayer then
             local esp = ESPCache[player]
-            if IsAliveF(player) and not IsTeammate(player) then
+            if IsAliveF(player) and not IsTeammate(player)
+                and Whitelist.CanESP(player) then
                 local char = player.Character
                 if Settings.Chams then ApplyChams(player, char) else RemoveChams(player) end
                 UpdateSkeleton(player, char, cam)
@@ -4505,6 +5506,13 @@ local function Cleanup()
         pcall(function() MiphaSideButton:Destroy() end)
         MiphaSideButton = nil
     end
+    Whitelist.Open = false
+    Whitelist.Selected = nil
+    if Whitelist.Gui then
+        pcall(function() Whitelist.Gui:Destroy() end)
+        Whitelist.Gui = nil
+    end
+    if Whitelist.UI then Whitelist.UI.Window, Whitelist.UI.Scroll = nil, nil end
     pcall(function() ScreenGui:Destroy() end)
  
     ESPCache, chamHighlights, skeletonLines = {}, {}, {}
